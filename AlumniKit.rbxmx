@@ -1,0 +1,342 @@
+<roblox version="4"><Item class="Folder" referent="RBXAlumniKit"><Properties><string name="Name">AlumniKit</string></Properties><Item class="ModuleScript" referent="RBXAlumni"><Properties><string name="Name">Alumni</string><ProtectedString name="Source">return {
+    Core=require(script.Core), Movement=require(script.Movement),
+    Abilities=require(script.Abilities), Animation=require(script.Animation),
+    Camera=require(script.Camera), Rounds=require(script.Rounds)
+}
+</ProtectedString></Properties><Item class="ModuleScript" referent="RBXAbilities"><Properties><string name="Name">Abilities</string><ProtectedString name="Source">local Abilities = {}
+-- Only tagged, visible anchors within range are valid targets.
+function Abilities.grapple(core, movement, state, root, target, now)
+    if now &lt; (state.busy or 0) or typeof(target) ~= "Instance"
+        or not target:IsA("BasePart") or not target:IsDescendantOf(workspace)
+        or not target:HasTag("AlumniAnchor") then return false end
+    local delta = target.Position - root.Position
+    if delta.Magnitude &lt; 6 or delta.Magnitude &gt; 85 then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {root.Parent}
+    local hit = workspace:Raycast(root.Position, delta, params)
+    if not hit or hit.Instance ~= target then return false end
+    if not core.spend(state, "Grapple", now, 5, 30) then return false end
+    local duration = math.min(0.65, (delta.Magnitude - 4) / 90)
+    state.busy = now + duration
+    movement.push(root, delta.Unit, 90, duration)
+    return true
+end
+return Abilities
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXAnimation"><Properties><string name="Name">Animation</string><ProtectedString name="Source">local Animation = {}
+function Animation.bank(humanoid, ids)
+    local rig = humanoid.RigType.Name
+    local animator = humanoid:WaitForChild("Animator", 5)
+    assert(animator and ids[rig], "Animator or rig mapping missing")
+    local tracks, current = {}, nil
+    for name, id in pairs(ids[rig]) do
+        local asset = Instance.new("Animation")
+        asset.AnimationId = "rbxassetid://" .. id
+        tracks[name] = animator:LoadAnimation(asset)
+        asset:Destroy()
+    end
+    return {
+        play = function(name, fade, priority)
+            local track = assert(tracks[name], "Unknown track")
+            if current then current:Stop(fade or 0.15) end
+            track.Priority = priority or Enum.AnimationPriority.Action
+            track:Play(fade or 0.15)
+            current = track
+            return track
+        end,
+        destroy = function()
+            for _, track in pairs(tracks) do track:Stop(0) track:Destroy() end
+        end
+    }
+end
+return Animation
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXCamera"><Properties><string name="Name">Camera</string><ProtectedString name="Source">local Camera = {}
+local tweenService = game:GetService("TweenService")
+function Camera.fov(value, seconds)
+    local tween = tweenService:Create(workspace.CurrentCamera, TweenInfo.new(seconds), {FieldOfView=value})
+    tween:Play()
+    return tween
+end
+function Camera.shake(strength, seconds)
+    local run = game:GetService("RunService")
+    local start = os.clock()
+    run:UnbindFromRenderStep("AlumniShake")
+    run:BindToRenderStep("AlumniShake", Enum.RenderPriority.Camera.Value + 1, function()
+        local t = os.clock()-start
+        if t &gt;= seconds then run:UnbindFromRenderStep("AlumniShake") return end
+        local cam = workspace.CurrentCamera
+        local a = strength * (1-t/seconds)
+        cam.CFrame = cam.CFrame * CFrame.new(math.noise(t*31,1)*a, math.noise(1,t*37)*a,0)
+    end)
+end
+function Camera.shot(goal, seconds)
+    local cam = workspace.CurrentCamera
+    local previous, frame = cam.CameraType, cam.CFrame
+    cam.CameraType = Enum.CameraType.Scriptable
+    local tween = tweenService:Create(cam, TweenInfo.new(seconds), {CFrame=goal})
+    tween:Play()
+    tween.Completed:Wait()
+    cam.CFrame = frame
+    cam.CameraType = previous
+end
+return Camera
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXCore"><Properties><string name="Name">Core</string><ProtectedString name="Source">-- Engine-independent state for server-owned sessions. All times in seconds.
+local Core = {}
+
+function Core.runner(now)
+    return {energy = 100, updated = now, ready = {}}
+end
+
+function Core.tick(r, now, sprint)
+    local elapsed = math.max(0, now - r.updated)
+    r.updated = now
+    r.energy = math.max(0, math.min(100, r.energy + elapsed * (sprint and -16 or 10)))
+    return sprint and r.energy &gt; 0
+end
+
+function Core.spend(r, name, now, delay, cost)
+    if now &lt; (r.ready[name] or 0) or r.energy &lt; cost then return false end
+    r.ready[name] = now + delay
+    r.energy = r.energy - cost
+    return true
+end
+
+function Core.race(gates, laps, start)
+    assert(gates &gt;= 2 and laps &gt;= 1)
+    return {gates=gates, laps=laps, start=start, nextGate=1, lap=1}
+end
+
+function Core.pass(r, gate, now)
+    if r.time or now &lt; r.start or gate ~= r.nextGate then return false end
+    r.nextGate = gate + 1
+    if gate == r.gates then
+        if r.lap == r.laps then
+            r.time = now - r.start
+        else
+            r.lap = r.lap + 1
+            r.nextGate = 1
+        end
+    end
+    return true
+end
+
+return Core
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXMovement"><Properties><string name="Name">Movement</string><ProtectedString name="Source">local Movement = {}
+Movement.actions = {
+    Dash = {speed=76, duration=0.16, delay=1.4, cost=20},
+    Slide = {speed=45, duration=0.8, delay=2.5, cost=12}
+}
+
+function Movement.push(root, direction, speed, duration)
+    local attachment = Instance.new("Attachment")
+    attachment.Parent = root
+    local drive = Instance.new("LinearVelocity")
+    drive.Attachment0 = attachment
+    drive.VectorVelocity = direction * speed
+    drive.MaxForce = root.AssemblyMass * 1200
+    drive.Parent = root
+    local debris = game:GetService("Debris")
+    debris:AddItem(drive, duration)
+    debris:AddItem(attachment, duration)
+end
+
+function Movement.use(core, state, name, humanoid, root, now)
+    local action = Movement.actions[name]
+    if not action or now &lt; (state.busy or 0) then return false end
+    if name == "Slide" and humanoid.FloorMaterial == Enum.Material.Air then return false end
+    local look = root.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude &lt; 0.01 then return false end
+    if not core.spend(state, name, now, action.delay, action.cost) then return false end
+    state.busy = now + action.duration
+    Movement.push(root, flat.Unit, action.speed, action.duration)
+    return true
+end
+return Movement
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXRecords"><Properties><string name="Name">Records</string><ProtectedString name="Source">-- Require on server only. One namespace per course version.
+return function(course)
+    local store = game:GetService("DataStoreService"):GetDataStore("AlumniTimes_"..course)
+    return {
+        load = function(userId)
+            return pcall(function() return store:GetAsync(tostring(userId)) end)
+        end,
+        save = function(userId, seconds)
+            assert(seconds &gt; 0 and seconds &lt; math.huge)
+            return pcall(function()
+                return store:UpdateAsync(tostring(userId), function(old)
+                    return math.min(old or seconds, seconds)
+                end)
+            end)
+        end
+    }
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBXRounds"><Properties><string name="Name">Rounds</string><ProtectedString name="Source">local Rounds = {}
+-- Snapshot a FIFO queue. Remaining players retain their order.
+function Rounds.take(queue, minimum, maximum)
+    assert(minimum &gt; 0 and maximum &gt;= minimum)
+    local group = {}
+    if #queue &gt;= minimum then
+        for i=1,math.min(#queue, maximum) do group[i] = table.remove(queue,1) end
+    end
+    return group
+end
+function Rounds.results(races)
+    local rows = {}
+    for player, race in pairs(races) do
+        if race.time then table.insert(rows, {name=player.Name, time=race.time}) end
+    end
+    table.sort(rows, function(a,b) return a.time &lt; b.time end)
+    return rows
+end
+return Rounds
+</ProtectedString></Properties></Item></Item><Item class="Script" referent="RBXRaceServer"><Properties><string name="Name">RaceServer</string><ProtectedString name="Source">-- Empty baseplate demo. Insert the model under ReplicatedStorage first.
+local Players = game:GetService("Players")
+local folder = game.ReplicatedStorage:WaitForChild("AlumniKit")
+local A = require(folder.Alumni)
+local event = Instance.new("RemoteEvent")
+event.Name = "Controls"
+event.Parent = folder
+local states, races, queue = {}, {}, {}
+local clock = function() return workspace:GetServerTimeNow() end
+local function block(name, position, size, color)
+    local p = Instance.new("Part")
+    p.Name, p.Anchored, p.Size = name, true, size
+    p.Position, p.Color, p.Parent = position, color, workspace
+    return p
+end
+block("Track", Vector3.new(0,4,-90), Vector3.new(52,2,226), Color3.fromRGB(38,47,69))
+local hook = block("Anchor",Vector3.new(0,18,-75),Vector3.new(5,5,5), Color3.fromRGB(255,174,48))
+hook:AddTag("AlumniAnchor")
+for i=1,3 do
+    local gate = block("Gate"..i,Vector3.new(0,17,-60*i),Vector3.new(52,24,3), Color3.fromRGB(35,232,198))
+    gate.CanCollide, gate.CanQuery, gate.Transparency = false, false, 0.72
+    gate.Touched:Connect(function(part)
+        local player = Players:GetPlayerFromCharacter(part.Parent)
+        local race = player and races[player]
+        if not race or not A.Core.pass(race, i, clock()) then return end
+        player:SetAttribute("Status", race.time and string.format("Finished in %.2fs",race.time) or "Gate "..i.." / 3")
+    end)
+end
+local function join(player)
+    if states[player] then return end
+    states[player] = A.Core.runner(clock())
+    table.insert(queue,player)
+    player:SetAttribute("Status","Queued for next heat")
+    player.CharacterAdded:Connect(function()
+        local s = states[player]
+        if s then s.sprint = false end
+    end)
+end
+Players.PlayerAdded:Connect(join)
+for _,p in ipairs(Players:GetPlayers()) do join(p) end
+Players.PlayerRemoving:Connect(function(p)
+    states[p], races[p] = nil,nil
+    local index = table.find(queue,p)
+    if index then table.remove(queue,index) end
+end)
+event.OnServerEvent:Connect(function(p, action, argument)
+    local s, race, now = states[p], races[p], clock()
+    if not s or not race or now &lt; race.start or race.time then return end
+    if action == "Sprint" then s.sprint = argument == true return end
+    if now &lt; (s.request or 0) then return end
+    s.request = now + 0.08
+    local char = p.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local h = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not h or h.Health &lt;= 0 then return end
+    local accepted
+    if action == "Grapple" then
+        accepted = A.Abilities.grapple(A.Core,A.Movement,s,root,argument,now)
+    elseif action == "Slide" or action == "Dash" then
+        accepted = A.Movement.use(A.Core,s,action,h,root,now)
+    end
+    if accepted then event:FireClient(p,action) end
+end)
+task.spawn(function()
+    while task.wait(0.1) do
+        local now = clock()
+        for p,s in pairs(states) do
+            local race = races[p]
+            local active = race and now &gt;= race.start and not race.time
+            local sprint = A.Core.tick(s,now,active and s.sprint)
+            if s.energy == 0 then s.sprint = false end
+            local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+            if h then h.WalkSpeed = race and now &lt; race.start and 0 or (sprint and 28 or 16) end
+            p:SetAttribute("Stamina", math.floor(s.energy))
+        end
+    end
+end)
+while task.wait(1) do
+    local group = A.Rounds.take(queue,1,8)
+    local start = clock()+3
+    for index,p in ipairs(group) do
+        local char = p.Character
+        if char and char:FindFirstChild("HumanoidRootPart") then
+            char:PivotTo(CFrame.new((index-4.5)*5,9,0))
+            states[p] = A.Core.runner(clock())
+            races[p] = A.Core.race(3,1,start)
+            p:SetAttribute("StartTime",start)
+            p:SetAttribute("Status","Run through the three green gates")
+        else
+            table.insert(queue,p)
+        end
+    end
+    if next(races) then
+        repeat
+            task.wait(0.25)
+            local running = false
+            for _,race in pairs(races) do if not race.time then running = true end end
+        until not running or clock() &gt;= start+35
+        local results = A.Rounds.results(races)
+        local winner = results[1]
+        for p in pairs(races) do
+            p:SetAttribute("Status",winner and string.format("Winner  %s  %.2fs",winner.name,winner.time) or "Time up")
+            table.insert(queue,p)
+        end
+        races = {}
+        task.wait(4)
+    end
+end
+</ProtectedString></Properties></Item><Item class="LocalScript" referent="RBXRaceClient"><Properties><string name="Name">RaceClient</string><ProtectedString name="Source">local player = game.Players.LocalPlayer
+local kit = game.ReplicatedStorage:WaitForChild("AlumniKit")
+local event = kit:WaitForChild("Controls")
+local camera = require(kit.Alumni).Camera
+local input = game:GetService("UserInputService")
+local mouse = player:GetMouse()
+local gui = Instance.new("ScreenGui")
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+local label = Instance.new("TextLabel")
+label.AnchorPoint = Vector2.new(0.5,0)
+label.Position = UDim2.fromScale(0.5,0.04)
+label.Size = UDim2.fromScale(0.65,0.105)
+label.BackgroundColor3 = Color3.fromRGB(17,23,36)
+label.BackgroundTransparency = 0.12
+label.TextColor3 = Color3.fromRGB(141,255,225)
+label.Font = Enum.Font.GothamBold
+label.TextScaled = true
+label.Parent = gui
+Instance.new("UICorner",label)
+local keys = {Q="Dash",C="Slide",E="Grapple",LeftShift="Sprint"}
+input.InputBegan:Connect(function(key, used)
+    local action = keys[key.KeyCode.Name]
+    if used or not action then return end
+    if action == "Grapple" then event:FireServer(action,mouse.Target)
+    else event:FireServer(action,true) end
+end)
+input.InputEnded:Connect(function(key)
+    if key.KeyCode == Enum.KeyCode.LeftShift then event:FireServer("Sprint",false) end
+end)
+event.OnClientEvent:Connect(function()
+    camera.shake(0.32,0.18)
+    camera.fov(82,0.1)
+    task.wait(0.15)
+    camera.fov(70,0.3)
+end)
+while task.wait(0.1) do
+    local remaining = (player:GetAttribute("StartTime") or 0) - workspace:GetServerTimeNow()
+    local status = remaining &gt; 0 and tostring(math.ceil(remaining)) or player:GetAttribute("Status")
+    label.Text = string.format("%s   •   Energy %d\nShift  Sprint     Q  Dash     C  Slide     E  Aim at orange cube",
+        status or "Loading",player:GetAttribute("Stamina") or 0)
+end
+</ProtectedString></Properties></Item></Item></roblox>
